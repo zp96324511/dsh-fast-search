@@ -193,8 +193,10 @@ await check('/status 在预膨胀的 FTS5 库上保持快速（F1/F2 回归）',
   const res = await call('/status');
   const took = Date.now() - began;
   assert.equal(res.status, 200);
+  /* 真正的证据是上面的 docs 取值：它来自 files 水位线，不扫 FTS。时间只做一个宽松上限，
+   * 免得 CI 机器忙时因为单次调度抖动误报（旧实现在 740MB 库上要 12s，这里只要不是那个量级就说明没走老路）。 */
   assert.equal(res.json.docs, 3, 'docs 走 files 水位线之和，不因墓碑膨胀而变大');
-  assert.ok(took < 500, `/status 应快速返回，实际 ${took}ms`);
+  assert.ok(took < 2000, `/status 不应走整库扫描，实际 ${took}ms`);
 
   /* compact() 把墓碑清掉：rowid 复位、文件表口径不变 */
   const result = store.compact();

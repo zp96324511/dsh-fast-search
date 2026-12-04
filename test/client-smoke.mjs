@@ -267,6 +267,15 @@ function render(component, props = {}) {
   return tree;
 }
 
+/** 同 render，但**不调用清理函数**：轮询 effect 的 cleanup 会 clearTimeout，
+ * 想观察定时器真的触发（F5 的 /vectors 轮询）就必须让它活着。 */
+function renderWithTimers(component, props = {}) {
+  slotIndex = 0;
+  const tree = component(props);
+  for (const fn of effects.splice(0)) fn();
+  return tree;
+}
+
 function* walk(node) {
   if (node === null || node === undefined || typeof node !== 'object') return;
   if (Array.isArray(node)) {
@@ -294,6 +303,19 @@ assert.ok(registeredLocales.zh.hint.includes('&') && registeredLocales.zh.hint.i
   '空态文案要提示 AND/OR 的符号写法');
 assert.ok(registeredLocales.zh.emptySyntax.includes('A & B') && registeredLocales.zh.emptySyntax.includes('A | B'),
   '无结果文案要给出可照抄的语法样例');
+
+/* F4 探测去重：首次挂载会同时触发 status / workspaces / update 三个 effect，
+ * 它们都走 probeBase()——in-flight 去重后只该有一次 /status 探测，
+ * /workspaces 复用同一个已探明前缀。这条断言只看挂载当下的请求序列，不依赖时间窗
+ * （按「2 秒缓存」写会在快慢不同的 CI 机器上翻转）。 */
+await new Promise((resolve) => setTimeout(resolve, 30));
+{
+  const statusAt = requests.findIndex((r) => r.url.endsWith('/status'));
+  const statusCalls = requests.filter((r) => r.url.endsWith('/status'));
+  assert.equal(statusCalls.length, 1, `首次挂载只应探测一次 /status，实际 ${statusCalls.length} 次`);
+  const wsAt = requests.findIndex((r) => r.url.endsWith('/workspaces'));
+  assert.ok(wsAt > statusAt, `/workspaces 应复用探测结果，排在 /status 之后（实际 ${wsAt} vs ${statusAt}）`);
+}
 
 /* ------------------------------------------------------------------ *
  * 渲染面板：有结果（按 Hook 顺序预置 state，跳过异步）
@@ -428,20 +450,6 @@ assert.equal(noVecSem.props.value, 'off', '没有向量服务时语义值归一�
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.ok(requests.some((r) => r.url.endsWith('/update')), '面板挂载后应检查更新，实际：' + requests.map((r) => r.url).join(', '));
 
-/* F4 探测去重：全新一轮「三 effect 并发挂载」路径。client.js 的探测状态在模块闭包里，
- * 这里用直接 import client.js 前先验证不了内部——改为验证可观察行为：
- * 首帧挂载（render(panel) 触发三个 effect）后，/status 恰好只在探测时发过一次。
- * 上面的请求记录已经证明挂载期的 /status 总次数；这里补断言：不重置探测的前提下，
- * 再次挂载（render）不再多打 /status（走已探明前缀）。 */
-{
-  const countStatus = () => requests.filter((r) => r.url.includes('/status')).length;
-  const before = countStatus();
-  slotState = ['', '', null, FAKE_STATUS, false, null, 0];
-  render(panel);
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  const after = countStatus();
-  assert.equal(after, before, `二次挂载不应重打 /status（${before} → ${after}）`);
-}
 
 /* 命中片段必须带上 mark 结构，而不是 HTML 字符串 */
 const marks = [];
@@ -632,6 +640,24 @@ const kindRequest = [...requests].reverse().find((request) => request.url.includ
 assert.ok(kindRequest, '切换类型后要重跑当前查询');
 assert.deepEqual(JSON.parse(kindRequest.body).kinds, ['tool/result', 'user/message'],
   '类型筛选以数组发给宿主');
+
+/* F5 embedding 阶段的轮询走轻量 /vectors：远端慢的时候不能再每 1.5s 打一次重 /status
+ * （它会统计 FTS，库越大越慢，正是宿主被拖住的成因之一）。 */
+slotState = ['', '', null, {
+  ...FAKE_STATUS,
+  vectors: {
+    ...FAKE_STATUS.vectors,
+    progress: { ...FAKE_STATUS.vectors.progress, phase: 'embedding', chunks: 900, chunksTotal: 13219 },
+  },
+}, false, null, 0];
+renderWithTimers(panel);
+await new Promise((resolve) => setTimeout(resolve, 60)); /* 让挂载期的 statusApi 落定 */
+const pollMark = requests.length;
+await new Promise((resolve) => setTimeout(resolve, 2000)); /* 轮询间隔 1500ms */
+const polled = requests.slice(pollMark);
+assert.ok(polled.some((r) => r.url.endsWith('/vectors')), '建库轮询应走 /vectors，实际：' + polled.map((r) => r.url).join(', '));
+assert.equal(polled.filter((r) => r.url.endsWith('/status')).length, 0,
+  'embedding 轮询期间不应再打 /status，实际：' + polled.map((r) => r.url).join(', '));
 
 console.log('client.js 冒烟通过：槽注册 2 个、图标尺寸、空态语法提示、控件前置、搜索按钮、输入不自动搜索、回车检索新词、日期区间、消息类型筛选、语义下拉、结果树与高亮结构、升级提示');
 

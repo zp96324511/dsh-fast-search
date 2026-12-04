@@ -22,7 +22,38 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       # 零依赖项目不需要 install；这一步既是校验，也是「真的没有运行期依赖」的证明。
-      - name: manifest + syntax + smoke tests
+      - name: 清单
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
-        run: npm run check
+        run: node scripts/check-manifest.mjs
+      - name: 语法
+        run: |
+          node --check index.js
+          node --check update.js
+          node --check client.js
+          node --check src/vectors.js
+      # 每个冒烟单独一步：失败时 job 里直接能看到是哪一个，不必翻整段日志。
+      - name: smoke: update
+        env:
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+        run: node test/update-smoke.mjs
+      - name: smoke: paths
+        env:
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+        run: node test/paths-smoke.mjs
+      - name: smoke: client
+        env:
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+        run: node test/client-smoke.mjs
+      - name: smoke: vectors
+        env:
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+        run: node test/vectors-smoke.mjs
+      - name: smoke: query
+        env:
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+        run: node test/query-smoke.mjs
+      - name: smoke: http
+        env:
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+        run: node test/http-smoke.mjs

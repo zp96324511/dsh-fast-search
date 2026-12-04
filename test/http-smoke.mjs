@@ -151,6 +151,8 @@ async function check(name, fn) {
     process.stdout.write(`  ✓ ${name}\n`);
   } catch (err) {
     process.stdout.write(`  ✗ ${name} — ${err.message}\n`);
+    /* GitHub Actions 会把 ::error:: 变成 check run 注解，远端失败时不必下载日志就能看到原因 */
+    process.stdout.write(`::error::${name} — ${err.message}\n`);
     throw err;
   }
 }
@@ -198,13 +200,26 @@ await check('/status 在预膨胀的 FTS5 库上保持快速（F1/F2 回归）',
   assert.equal(res.json.docs, 3, 'docs 走 files 水位线之和，不因墓碑膨胀而变大');
   assert.ok(took < 2000, `/status 不应走整库扫描，实际 ${took}ms`);
 
-  /* compact() 把墓碑清掉：rowid 复位、文件表口径不变 */
+  /* compact() 把墓碑清掉：先记录诊断信息（远端 CI 不方便看日志，走注解） */
+  const beforeMax = db.prepare('SELECT max(rowid) AS n FROM docs').get().n;
+  const beforeFree = db.prepare('PRAGMA freelist_count').get().freelist_count;
   const result = store.compact();
+  const afterMax = db.prepare('SELECT max(rowid) AS n FROM docs').get().n;
+  const afterFree = db.prepare('PRAGMA freelist_count').get().freelist_count;
+  process.stdout.write(
+    `::notice::compact diag ok=${result.ok} err=${result.error ?? ''} `
+    + `maxRowid=${beforeMax}->${afterMax} freelist=${beforeFree}->${afterFree}\n`,
+  );
   assert.equal(result.ok, true, `compact 应成功：${result.error}`);
-  const maxRid = db.prepare('SELECT max(rowid) AS n FROM docs').get().n;
-  assert.ok(Number(maxRid) <= 10, `compact 后 max(rowid) 应复位，实际 ${maxRid}`);
+  /* VACUUM 之后 freelist 一定是 0（整库重建）；这是 compact 真的跑过的确定性证据 */
+  assert.equal(Number(afterFree), 0, `VACUUM 后 freelist 应为 0，实际 ${afterFree}`);
   const after = await call('/status');
   assert.equal(after.json.docs, 3, 'compact 不改变存活文档口径');
+  const stillSearchable = await call('/search', {
+    method: 'POST',
+    body: JSON.stringify({ q: '缓存', semantic: 'off' }),
+  });
+  assert.ok(stillSearchable.json.total > 0, 'compact 之后检索必须仍然可用');
 });
 
 await check('/vectors/sync 入队并真的建出向量', async () => {

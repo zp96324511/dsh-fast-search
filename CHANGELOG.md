@@ -1,6 +1,6 @@
 # 变更记录
 
-## 0.7.0 — 2026-12-04
+## 0.7.1 — 2026-12-04
 
 **修复面板加载卡顿与宿主被拖慢：`/status` 从冷 12.4s（并发 48s）降到热 <50ms，索引库不再墓碑膨胀。**
 
@@ -29,10 +29,13 @@ yhzp 设备上的完整诊断（740MB 库 / 174 万墓碑 / 面板一开 4 次�
   也可 `POST /reindex {"compact":true}` 手动触发。VACUUM 独占锁库，只在空闲期跑。
 - `src/vectors.js`（F8）：`VectorEngine` 记录连续嵌入失败次数，达到 `maxConsecutiveErrors`（默认 5，0 关闭）
   自动暂停并写明原因；探活成功或手动恢复后自动解停。远端故障不再空转轮询。
-- 测试：`query-smoke` 断言 F2/F3 聚合口径与 F6 追加（rowid 保留）；`http-smoke` 增加预膨胀库上
-  `/status` 快速返回 + `compact()` 后 `max(rowid)` 复位；`client-smoke` 断言二次挂载不重打 `/status`；
+- 测试：`query-smoke` 断言 F2/F3 聚合口径与 F6 追加（rowid 保留），并覆盖老库 `sessions.last_doc_time`
+  补列与回填；`http-smoke` 增加预膨胀库上 `/status` 快速返回 + `compact()` 后 `freelist_count` 归零
+  且检索仍可用；`client-smoke` 断言挂载只探测一次 `/status`、embedding 轮询走 `/vectors`；
   `vectors-smoke` 断言 F8 自动暂停/自动恢复。
-- 文档：README 实测表补充 0.7.0 的 `/status` 数据；`docs/perf.md`（新增）记录本次诊断的完整数据。
+- CI：自检拆成分步（清单 / 语法 / 每个冒烟各一步），失败时直接定位到具体测试；测试失败输出
+  `::error::`，GitHub Actions 会生成可读注解。
+- 文档：README 实测表补充 0.7.1 的 `/status` 数据；`docs/perf.md`（新增）记录本次诊断的完整数据。
 
 ## 0.6.3 — 2026-11-23
 

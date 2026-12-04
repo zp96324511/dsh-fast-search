@@ -285,7 +285,9 @@ await check('/workspaces 返回工作区、会话数与文档数', async () => {
   const work = res.json.workspaces.find((item) => item.cwd === 'C:\\work');
   assert.equal(work.sessions, 1);
   assert.equal(work.docs, 2);
-  assert.ok(Number.isFinite(work.updatedAt) && work.updatedAt > 0, 'updatedAt（索引时刻）应为正数');
+  /* updatedAt 是「最后一条消息时间」：写文件时存的 max(doc.time)，不是索引时刻。
+   * b.jsonl 的文档时间是 2000，a.jsonl 是 3000，所以排序是 other → work。 */
+  assert.equal(work.updatedAt, 2000);
 });
 
 await check('/search 按工作区筛选（FTS total 与分组一起收窄）', async () => {

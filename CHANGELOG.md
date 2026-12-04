@@ -12,8 +12,9 @@ yhzp 设备上的完整诊断（740MB 库 / 174 万墓碑 / 面板一开 4 次�
 - `src/store.js`（F2）：`stats()` 的 `docs` 走 `files` 表水位线求和（B-tree 小表），
   不再对 FTS5 做 `count(*)`；口径与 FTS 存活文档一致（`replaceFile`/`appendDocs`/`removeFile` 同步维护）。
 - `src/store.js`（F3）：`workspaces()` 改从 `sessions`/`files` 小表聚合（`SUM(files.docs)`），
-  不再扫 FTS5；**`updatedAt` 语义从「最后一条消息时间」变为「最后索引时间」**
-  （`sessions.updated_at`，下拉排序用途不受影响）。
+  不再扫 FTS5。`updatedAt` 仍是「最后一条消息时间」：`sessions` 新增 `last_doc_time`，
+  写文件时顺手存 `max(doc.time)`（老库打开时自动加列，`compact()` 回填历史行；未回填前回退到索引时刻）。
+  同刻并列时按 `cwd` 兜底排序，结果稳定。
 - `client.js`（F4）：`probeBase` 加 in-flight 去重——面板挂载的三个并发 effect 只发一次探测；
   探测载荷在 2s 内被 `statusApi` 复用，面板打开从 4 次 `/status` 降到 1 次。
 - `client.js`（F5）：embedding 阶段的轮询改打轻量 `GET /vectors` 并并入 status，

@@ -72,6 +72,22 @@ export function normalizeKinds(value) {
   return out.length === 0 ? null : out;
 }
 
+/**
+ * 一批文档里最后一条消息的时间。工作区下拉要按它排序，写入口顺手算掉，
+ * 省得排序时再去 FTS5 上做聚合（那里 session_id 是 UNINDEXED）。
+ *
+ * @param {Array<{ time: number }>} docs
+ * @returns {number} 全为 0 或空数组时返回 0
+ */
+function maxDocTime(docs) {
+  let max = 0;
+  for (const doc of docs) {
+    const time = Number(doc?.time) || 0;
+    if (time > max) max = time;
+  }
+  return max;
+}
+
 const CREATE_SQL = `
 CREATE TABLE IF NOT EXISTS files(
   path        TEXT PRIMARY KEY,
@@ -86,7 +102,8 @@ CREATE TABLE IF NOT EXISTS sessions(
   cwd         TEXT,
   created_at  INTEGER,
   title       TEXT,
-  updated_at  INTEGER
+  updated_at  INTEGER,
+  last_doc_time INTEGER
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(
   text,
@@ -128,6 +145,19 @@ CREATE TABLE IF NOT EXISTS vec_refs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS vec_refs_hash ON vec_refs(hash);
 `;
+
+/**
+ * 0.7.0 给 sessions 加 `last_doc_time`：工作区下拉要按「最后一条消息时间」排序，
+ * 但又不能去扫 FTS5（session_id 是 UNINDEXED，全表聚合随墓碑膨胀越来越慢）。
+ * 写文件时顺手算 max(doc.time) 存进小表，排序与展示都读它，一次 FTS 聚合都不做。
+ * 老库没有这一列，打开时补上（幂等）；历史行留 NULL，workspaces() 回退到 updated_at。
+ * @param {any} db
+ */
+function migrateSessionSchema(db) {
+  const columns = db.prepare('PRAGMA table_info(sessions)').all().map((row) => row.name);
+  if (columns.includes('last_doc_time')) return;
+  db.exec('ALTER TABLE sessions ADD COLUMN last_doc_time INTEGER');
+}
 
 /**
  * 0.5.x 的向量表是 vec_chunks(path, hash, …, scale, vec BLOB)：同一段文本在每个文件里
@@ -181,6 +211,7 @@ export class Store {
   /** 建表；`files` 表存在即认为结构就绪。 */
   #create() {
     this.db.exec(CREATE_SQL);
+    migrateSessionSchema(this.db);
     migrateVectorSchema(this.db);
   }
 
@@ -204,10 +235,12 @@ export class Store {
       ),
       delFile: db.prepare('DELETE FROM files WHERE path = ?'),
       upsertSession: db.prepare(
-        'INSERT INTO sessions(session_id, cwd, created_at, title, updated_at) VALUES (?, ?, ?, ?, ?) ' +
+        'INSERT INTO sessions(session_id, cwd, created_at, title, updated_at, last_doc_time) ' +
+          'VALUES (?, ?, ?, ?, ?, ?) ' +
           'ON CONFLICT(session_id) DO UPDATE SET cwd = excluded.cwd, ' +
           'created_at = COALESCE(excluded.created_at, sessions.created_at), ' +
-          'title = COALESCE(excluded.title, sessions.title), updated_at = excluded.updated_at',
+          'title = COALESCE(excluded.title, sessions.title), updated_at = excluded.updated_at, ' +
+          'last_doc_time = MAX(COALESCE(sessions.last_doc_time, 0), COALESCE(excluded.last_doc_time, 0))',
       ),
       allFiles: db.prepare('SELECT path, size, mtime_ms FROM files'),
       /* 文档总数走 files 表的 docs 水位线求和（B-tree，649 行），而不是 FTS5 的
@@ -233,10 +266,10 @@ export class Store {
       /* 工作区下拉列表：分开取「会话元数据」与「每会话文档数」再在 JS 合并。
        * 两条都是 B-tree 小表（sessions / files），**不碰 FTS5 的 docs 全表**——后者
        * session_id 是 UNINDEXED，全表聚合随墓碑膨胀会越扫越慢（0.6 里 0.4–0.6s 起）。
-       * sessions.updated_at 是索引时刻（replaceFile/appendDocs 写 Date.now()），
-       * 故 updatedAt 语义为「最后索引时间」而非「最后一条消息时间」（见 0.7.0 变更记录）。 */
+       * 排序键是 sessions.last_doc_time（写文件时算好的 max(doc.time)），语义仍是
+       * 「最后一条消息时间」；老库该列为 NULL 时由 workspaces() 回退到 updated_at。 */
       workspaceSessions: db.prepare(
-        "SELECT session_id, cwd, updated_at FROM sessions WHERE cwd IS NOT NULL AND cwd <> ''",
+        "SELECT session_id, cwd, updated_at, last_doc_time FROM sessions WHERE cwd IS NOT NULL AND cwd <> ''",
       ),
       workspaceDocsBySession: db.prepare(
         'SELECT session_id, SUM(docs) AS docs FROM files ' +
@@ -369,6 +402,7 @@ export class Store {
   replaceFile(path, { size, mtimeMs, header, title, docs }) {
     const sessionId = header?.id ?? null;
     const now = Date.now();
+    const lastDocTime = maxDocTime(docs);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.#deleteFileDocs(path);
@@ -386,7 +420,9 @@ export class Store {
       }
       this.st.upsertFile.run(path, size, mtimeMs, sessionId, docs.length, now);
       if (sessionId) {
-        this.st.upsertSession.run(sessionId, header?.cwd ?? null, header?.createdAt ?? null, title, now);
+        this.st.upsertSession.run(
+          sessionId, header?.cwd ?? null, header?.createdAt ?? null, title, now, lastDocTime,
+        );
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -413,6 +449,7 @@ export class Store {
   appendDocs(path, { size, mtimeMs, header, title, skipDocs, docs }) {
     const sessionId = header?.id ?? null;
     const now = Date.now();
+    const lastDocTime = maxDocTime(docs);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const doc of docs) {
@@ -429,7 +466,9 @@ export class Store {
       }
       this.st.addFileSize.run(size, mtimeMs, docs.length, now, path);
       if (sessionId) {
-        this.st.upsertSession.run(sessionId, header?.cwd ?? null, header?.createdAt ?? null, title, now);
+        this.st.upsertSession.run(
+          sessionId, header?.cwd ?? null, header?.createdAt ?? null, title, now, lastDocTime,
+        );
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -469,13 +508,22 @@ export class Store {
 
   /**
    * 一次性空间回收：合并 FTS5 段（清掉 0.6.x 时代累积的删除墓碑）再 VACUUM。
-   * 740MB 的膨胀库实测可回落到 200–250MB，max(rowid) 归零，count(*) 回到毫秒级。
+   * 740MB 的膨胀库实测可回落到 200–250MB，count(*) 回到毫秒级。
    * `optimize` 在 FTS5 内部自带事务；**VACUUM 不能放进 BEGIN IMMEDIATE**（SQLite 限制），
    * 所以这里不手动开事务，全程独占锁、短暂锁库——只在空闲期调用。
+   *
+   * 顺手回填 `sessions.last_doc_time`（0.7.0 新增列）：老库该列是 NULL，工作区下拉只能
+   * 回退到索引时刻。回填要扫一遍 docs，但这是已经决定要整库重建的维护路径，代价可以接受；
+   * `time` 在 FTS5 里是无类型列（按文本存），必须 CAST 成整数再取 MAX，否则 "9000" > "10000"。
    * @returns {{ ok: boolean, error?: string }}
    */
   compact() {
     try {
+      this.db.exec(
+        'UPDATE sessions SET last_doc_time = (' +
+          'SELECT MAX(CAST(d.time AS INTEGER)) FROM docs d WHERE d.session_id = sessions.session_id' +
+          ') WHERE last_doc_time IS NULL',
+      );
       this.db.exec("INSERT INTO docs(docs) VALUES ('optimize')");
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
       this.db.exec('VACUUM');
@@ -499,10 +547,11 @@ export class Store {
 
   /**
    * 工作区（项目）列表，供面板筛选下拉用。
-   * 按「最后索引时间」（sessions.updated_at）倒序——最近被索引的项目通常最活跃。
-   * 文档数走 files 表 docs 水位线求和，updatedAt 走 sessions 表的索引时刻，
-   * 两者都是 B-tree 小表，不随 FTS5 墓碑膨胀退化（0.7.0 变更：updatedAt 语义由
-   * 「最后一条消息时间」改为「最后索引时间」，下拉排序用途可接受）。
+   * 按「最后一条消息时间」（sessions.last_doc_time）倒序；该列只在小表里，写文件时
+   * 顺手算好，不需要为了排序去扫 FTS5。文档数走 files 表 docs 水位线求和，两者都是
+   * B-tree 小表，不随墓碑膨胀退化（0.7.0）。老库 last_doc_time 为 NULL 时回退到
+   * updated_at（索引时刻），下拉至少不会排到最前。
+   * 时间相同时按 cwd 兜底排序，保证结果稳定（同等键的 SQL 顺序不可依赖）。
    * @returns {Array<{ cwd: string, sessions: number, docs: number, updatedAt: number }>}
    */
   workspaces() {
@@ -522,13 +571,13 @@ export class Store {
       }
       item.sessions += 1;
       item.docs += docsBySession.get(row.session_id) ?? 0;
-      const updated = Number(row.updated_at) || 0;
+      const updated = Number(row.last_doc_time) || Number(row.updated_at) || 0;
       if (updated > item.updatedAt) item.updatedAt = updated;
     }
     /* 只剩会话元数据、文档数为 0 的工作区不放进下拉：选了也搜不到东西。 */
     return [...byCwd.values()]
       .filter((item) => item.docs > 0)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+      .sort((a, b) => (b.updatedAt - a.updatedAt) || a.cwd.localeCompare(b.cwd));
   }
 
   /**

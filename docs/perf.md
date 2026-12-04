@@ -38,11 +38,11 @@
 |---|---|---|
 | F1 | `dbBytes` 改 `stat`（含 `-wal`） | 单次 `/status` 12.4s → 热 <50ms |
 | F2 | `stats().docs` 走 `files` 水位线求和 | 摆脱墓碑对统计的影响，毫秒级 |
-| F3 | `workspaces()` 走 `sessions`/`files` 小表聚合 | 0.4–0.6s → <5ms；`updatedAt` 语义变为「最后索引时间」 |
+| F3 | `workspaces()` 走 `sessions`/`files` 小表聚合 | 0.4–0.6s → <5ms；`updatedAt` 仍取「最后一条消息时间」（`sessions.last_doc_time`，写文件时算好） |
 | F4 | `probeBase` in-flight 去重 + 载荷复用 | 面板打开 4×`/status` → 1 次 |
 | F5 | embedding 轮询走轻量 `/vectors` + 5 次无变化退避到 15s | 断掉「远端慢 → 轮询密 → 宿主卡」 |
 | F6 | 追加式索引（`files.docs` 做文档光标，只 INSERT 新增） | 终结墓碑膨胀；文件变小仍整文件 replace 兜底 |
-| F7 | `store.compact()`（FTS5 optimize + VACUUM），首轮对账后自动一次；`POST /reindex {"compact":true}` 手动 | 740MB 预期回落 200–250MB，`max(rowid)` 归零 |
+| F7 | `store.compact()`（FTS5 optimize + VACUUM），首轮对账后自动一次；`POST /reindex {"compact":true}` 手动 | 740MB 预期回落 200–250MB，`freelist_count` 归零，`count(*)` 回到毫秒级 |
 | F8 | 连续嵌入失败 ≥ `maxConsecutiveErrors`（默认 5）自动暂停；探活成功自动恢复 | 远端故障不再空转 |
 
 ## 设计取舍：为什么光标是文档数而不是字节偏移

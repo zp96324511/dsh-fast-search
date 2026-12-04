@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.js';
 import { compileQuery, toMatch } from '../src/tokenize.js';
 
@@ -179,9 +180,12 @@ try {
   assert.ok(kindRids instanceof Set && kindRids.size === 1, '语义召回的 rid 集合也要受类型约束');
 
   const list = store.workspaces();
-  assert.deepEqual(list.map((item) => item.cwd), ['C:\\alpha', 'C:\\beta'], '按最后索引时间倒序');
+  assert.deepEqual(list.map((item) => item.cwd), ['C:\\alpha', 'C:\\beta'], '按最后一条消息时间倒序');
   assert.deepEqual(list.map((item) => item.sessions), [2, 1]);
   assert.deepEqual(list.map((item) => item.docs), [4, 4]);
+  /* updatedAt 仍是「最后一条消息时间」：alpha 里 s3 的文档时间是 5000，beta 最新是 4000。
+   * 0.7.0 换了数据来源（写文件时存的 max(doc.time)，不再扫 FTS 聚合），语义不变。 */
+  assert.deepEqual(list.map((item) => item.updatedAt), [5000, 4000], 'updatedAt 取会话内最后一条消息时间');
 
   /* F2/F3 聚合口径回归：files.docs 水位线之和 == FTS 存活文档数；
    * workspaces() 的每工作区 docs 与文件表聚合一致。 */
@@ -219,6 +223,48 @@ try {
     /* 追加的文档可以被搜到 */
     const hit = store.search('追加');
     assert.equal(hit.total, 1, '追加文档可被检索');
+  }
+
+  /* 0.7.0 老库迁移：sessions 没有 last_doc_time 列时打开自动补列，
+   * 未回填前 workspaces() 回退到 updated_at；compact() 一次性回填成 max(doc.time)。 */
+  {
+    const legacyPath = path.join(root, 'legacy.db');
+    const raw = new DatabaseSync(legacyPath);
+    raw.exec(`
+      CREATE TABLE files(
+        path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
+        session_id TEXT, docs INTEGER NOT NULL DEFAULT 0, indexed_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions(
+        session_id TEXT PRIMARY KEY, cwd TEXT, created_at INTEGER, title TEXT, updated_at INTEGER
+      );
+      CREATE VIRTUAL TABLE docs USING fts5(
+        text, session_id UNINDEXED, seq UNINDEXED, kind UNINDEXED, role UNINDEXED, time UNINDEXED,
+        tokenize = 'unicode61 remove_diacritics 2'
+      );
+      CREATE TABLE doc_paths(path TEXT NOT NULL, rid INTEGER NOT NULL, PRIMARY KEY(path, rid)) WITHOUT ROWID;
+      INSERT INTO sessions(session_id, cwd, created_at, title, updated_at)
+        VALUES ('old', 'C:\\old', 1, '老会话', 777);
+      INSERT INTO files(path, size, mtime_ms, session_id, docs, indexed_at)
+        VALUES ('old.jsonl', 10, 1, 'old', 2, 999);
+      INSERT INTO docs(rowid, text, session_id, seq, kind, role, time)
+        VALUES (1, '老 库 文 本', 'old', 1, 'user/message', 'user', 8500),
+               (2, '老 库 追 加', 'old', 2, 'assistant/message', 'assistant', 12000);
+      INSERT INTO doc_paths(path, rid) VALUES ('old.jsonl', 1), ('old.jsonl', 2);
+    `);
+    raw.close();
+
+    const legacy = new Store(legacyPath);
+    assert.ok(
+      legacy.db.prepare('PRAGMA table_info(sessions)').all().some((row) => row.name === 'last_doc_time'),
+      '打开老库要自动补 last_doc_time 列',
+    );
+    assert.equal(legacy.workspaces()[0].updatedAt, 777, '未回填时回退到索引时刻');
+    const result = legacy.compact();
+    assert.equal(result.ok, true, `老库 compact 应成功：${result.error}`);
+    /* 12000 > 8500，且必须按整数比较（FTS5 的无类型列按文本存，"12000" < "8500"） */
+    assert.equal(legacy.workspaces()[0].updatedAt, 12_000, 'compact 回填 max(doc.time)，按整数比较');
+    legacy.close();
   }
 
   console.log(`query-smoke ok：${cases.length} 组语法 + 16 组筛选/类型断言`);

@@ -33,27 +33,27 @@ jobs:
           node --check client.js
           node --check src/vectors.js
       # 每个冒烟单独一步：失败时 job 里直接能看到是哪一个，不必翻整段日志。
-      - name: smoke: update
+      - name: "smoke: update"
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
         run: node test/update-smoke.mjs
-      - name: smoke: paths
+      - name: "smoke: paths"
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
         run: node test/paths-smoke.mjs
-      - name: smoke: client
+      - name: "smoke: client"
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
         run: node test/client-smoke.mjs
-      - name: smoke: vectors
+      - name: "smoke: vectors"
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
         run: node test/vectors-smoke.mjs
-      - name: smoke: query
+      - name: "smoke: query"
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
         run: node test/query-smoke.mjs
-      - name: smoke: http
+      - name: "smoke: http"
         env:
           DSH_HOME: ${{ runner.temp }}/dsh-home
         run: node test/http-smoke.mjs

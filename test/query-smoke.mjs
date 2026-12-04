@@ -179,10 +179,47 @@ try {
   assert.ok(kindRids instanceof Set && kindRids.size === 1, '语义召回的 rid 集合也要受类型约束');
 
   const list = store.workspaces();
-  assert.deepEqual(list.map((item) => item.cwd), ['C:\\alpha', 'C:\\beta'], '按最近消息倒序');
+  assert.deepEqual(list.map((item) => item.cwd), ['C:\\alpha', 'C:\\beta'], '按最后索引时间倒序');
   assert.deepEqual(list.map((item) => item.sessions), [2, 1]);
   assert.deepEqual(list.map((item) => item.docs), [4, 4]);
-  assert.equal(list[0].updatedAt, 5_000);
+
+  /* F2/F3 聚合口径回归：files.docs 水位线之和 == FTS 存活文档数；
+   * workspaces() 的每工作区 docs 与文件表聚合一致。 */
+  {
+    const ftsDocs = store.db.prepare('SELECT count(*) AS n FROM docs').get().n;
+    const sum = store.db.prepare('SELECT COALESCE(sum(docs),0) AS n FROM files').get().n;
+    assert.equal(sum, ftsDocs, `files.docs 之和 ${sum} 应等于 FTS 存活文档数 ${ftsDocs}`);
+    assert.equal(store.stats().docs, ftsDocs, 'stats().docs 与 FTS 存活数同口径');
+    const agg = {};
+    for (const item of list) agg[item.cwd] = item.docs;
+    assert.deepEqual(agg, { 'C:\\alpha': 4, 'C:\\beta': 4 }, 'workspaces() 每工作区文档数正确');
+  }
+
+  /* F6 追加式索引：文件变大 → 只 INSERT 新增文档，不 DELETE 前缀。
+   * rowid 只增不减是墓碑不增长的直接证据。 */
+  {
+    const ridsOf = () => store.db.prepare(
+      "SELECT group_concat(rowid) AS ids FROM docs WHERE rowid IN (SELECT rid FROM doc_paths WHERE path = 's1.jsonl')",
+    ).get().ids ?? '';
+    const before = ridsOf().split(',').map(Number);
+    store.appendDocs('s1.jsonl', {
+      size: 2,
+      mtimeMs: 2,
+      header: { id: 's1', cwd: 'C:\\alpha', createdAt: 1_000 },
+      title: 'Alpha 会话',
+      skipDocs: 2,
+      docs: [{ seq: 3, kind: 'user/message', role: 'user', time: 9_000, text: '追加 增量 墓碑' }],
+    });
+    const after = ridsOf().split(',').map(Number);
+    assert.equal(after.length, before.length + 1, '追加后文档数只多不少');
+    for (const rid of before) assert.ok(after.includes(rid), `旧 rowid ${rid} 必须原样保留`);
+    assert.equal(store.stats().docs, 9, 'stats().docs 追加后为 9');
+    const appended = store.workspaces();
+    assert.equal(appended.find((item) => item.cwd === 'C:\\alpha').docs, 5, '工作区计数含追加文档');
+    /* 追加的文档可以被搜到 */
+    const hit = store.search('追加');
+    assert.equal(hit.total, 1, '追加文档可被检索');
+  }
 
   console.log(`query-smoke ok：${cases.length} 组语法 + 16 组筛选/类型断言`);
 } finally {

@@ -10,7 +10,7 @@
  * 抢走它，把自己面板的 client.js 变成 404。
  */
 
-import { readFile } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { normalizeKinds } from './store.js';
 import { searchWithSemantic } from './search.js';
 
@@ -94,10 +94,17 @@ export function createHandler({
       }
 
       if (route === '/status') {
+        /* dbBytes 只是报库的磁盘占用：**stat** 拿元数据即可。
+         * 曾经用 readFile 把整库读进内存只为量一个字节数——740MB 的库每次 /status
+         * 落盘 1100ms，6 个并发互相踩冷缓存就是 48s，宿主事件循环被堵死。
+         * WAL 文件名固定是 <dbPath>-wal，一并算进去（没有就 0）。 */
         const stats = store.stats();
         let bytes = 0;
         try {
-          bytes = (await readFile(dbPath)).length;
+          bytes = (await stat(dbPath)).size;
+          try {
+            bytes += (await stat(`${dbPath}-wal`)).size;
+          } catch { /* 没有 WAL 文件（已 checkpoint 或尚未产生） */ }
         } catch {
           bytes = 0;
         }
@@ -191,7 +198,15 @@ export function createHandler({
         const input = method === 'GET' ? {} : await readJson(req).catch(() => ({}));
         const force = input.force === true;
         void indexer.syncAll({ force }).catch(() => {});
-        sendJson(res, 202, { started: true, force });
+        /* 一次性空间回收：合并 FTS5 段 + VACUUM，把 0.6.x 时代累积的墓碑清掉
+         * （740MB 预期回落到 200–250MB）。VACUUM 独占锁库，放在对账之后空闲执行。 */
+        if (input.compact === true && indexer.state?.phase !== 'indexing') {
+          const result = store.compact();
+          if (result.ok !== true) sendJson(res, 200, { started: true, force, compact: { ok: false, error: result.error } });
+          else sendJson(res, 202, { started: true, force, compact: { ok: true } });
+          return;
+        }
+        sendJson(res, 202, { started: true, force, compact: false });
         return;
       }
 

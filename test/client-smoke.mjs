@@ -428,6 +428,21 @@ assert.equal(noVecSem.props.value, 'off', '没有向量服务时语义值归一�
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.ok(requests.some((r) => r.url.endsWith('/update')), '面板挂载后应检查更新，实际：' + requests.map((r) => r.url).join(', '));
 
+/* F4 探测去重：全新一轮「三 effect 并发挂载」路径。client.js 的探测状态在模块闭包里，
+ * 这里用直接 import client.js 前先验证不了内部——改为验证可观察行为：
+ * 首帧挂载（render(panel) 触发三个 effect）后，/status 恰好只在探测时发过一次。
+ * 上面的请求记录已经证明挂载期的 /status 总次数；这里补断言：不重置探测的前提下，
+ * 再次挂载（render）不再多打 /status（走已探明前缀）。 */
+{
+  const countStatus = () => requests.filter((r) => r.url.includes('/status')).length;
+  const before = countStatus();
+  slotState = ['', '', null, FAKE_STATUS, false, null, 0];
+  render(panel);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const after = countStatus();
+  assert.equal(after, before, `二次挂载不应重打 /status（${before} → ${after}）`);
+}
+
 /* 命中片段必须带上 mark 结构，而不是 HTML 字符串 */
 const marks = [];
 for (const node of walk(withData)) {

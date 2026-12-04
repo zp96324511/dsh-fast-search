@@ -1,5 +1,38 @@
 # 变更记录
 
+## 0.7.0 — 2026-12-04
+
+**修复面板加载卡顿与宿主被拖慢：`/status` 从冷 12.4s（并发 48s）降到热 <50ms，索引库不再墓碑膨胀。**
+
+yhzp 设备上的完整诊断（740MB 库 / 174 万墓碑 / 面板一开 4 次并发 `/status`）定位出三条正反馈链：
+`/status` 每次 `readFile` 整读 740MB 只为量一个字节数；`stats()`/`workspaces()` 对 FTS5 全表做统计（扫墓碑）；
+高频追加的会话被整文件重灌（DELETE 只写墓碑），库越膨胀统计越慢。全部按根因修复：
+
+- `src/router.js`（F1）：`dbBytes` 改用 `stat`（含 `-wal`），不再整读数据库文件。
+- `src/store.js`（F2）：`stats()` 的 `docs` 走 `files` 表水位线求和（B-tree 小表），
+  不再对 FTS5 做 `count(*)`；口径与 FTS 存活文档一致（`replaceFile`/`appendDocs`/`removeFile` 同步维护）。
+- `src/store.js`（F3）：`workspaces()` 改从 `sessions`/`files` 小表聚合（`SUM(files.docs)`），
+  不再扫 FTS5；**`updatedAt` 语义从「最后一条消息时间」变为「最后索引时间」**
+  （`sessions.updated_at`，下拉排序用途不受影响）。
+- `client.js`（F4）：`probeBase` 加 in-flight 去重——面板挂载的三个并发 effect 只发一次探测；
+  探测载荷在 2s 内被 `statusApi` 复用，面板打开从 4 次 `/status` 降到 1 次。
+- `client.js`（F5）：embedding 阶段的轮询改打轻量 `GET /vectors` 并并入 status，
+  连续 5 次 progress 无变化退避到 15s；全文对账（短促）仍走 `/status`。
+- `src/indexer.js` + `src/store.js`（F6）：**追加式索引**——会话日志严格只追加，
+  文件变大时只 INSERT 新增文档（`store.appendDocs`，`files.docs` 水位线做文档光标），
+  不再 DELETE 前缀重灌，终结 FTS5 墓碑膨胀（rowid 从 191 万的增长曲线断掉）；
+  文件变小/重写仍走整文件 replace 兜底。zstd 多帧拼接实测可整体解压，但字节偏移不保证帧对齐，
+  所以光标用文档数而不是字节偏移，明文与压缩两种格式都正确。
+- `src/store.js` + `src/indexer.js` + `src/router.js`（F7）：`store.compact()` 一次性空间回收
+  （FTS5 `optimize` 合并段 + `VACUUM`，740MB 预期回落 200–250MB）；首轮对账全部成功后自动执行一次，
+  也可 `POST /reindex {"compact":true}` 手动触发。VACUUM 独占锁库，只在空闲期跑。
+- `src/vectors.js`（F8）：`VectorEngine` 记录连续嵌入失败次数，达到 `maxConsecutiveErrors`（默认 5，0 关闭）
+  自动暂停并写明原因；探活成功或手动恢复后自动解停。远端故障不再空转轮询。
+- 测试：`query-smoke` 断言 F2/F3 聚合口径与 F6 追加（rowid 保留）；`http-smoke` 增加预膨胀库上
+  `/status` 快速返回 + `compact()` 后 `max(rowid)` 复位；`client-smoke` 断言二次挂载不重打 `/status`；
+  `vectors-smoke` 断言 F8 自动暂停/自动恢复。
+- 文档：README 实测表补充 0.7.0 的 `/status` 数据；`docs/perf.md`（新增）记录本次诊断的完整数据。
+
 ## 0.6.3 — 2026-11-23
 
 **语义建库中不再显示「复用率」，建完之后才统计。**

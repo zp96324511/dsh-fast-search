@@ -169,6 +169,42 @@ await check('/status 带语义索引状态与默认模式', async () => {
   assert.equal(res.json.vectors.minItemScore, 0.4125, `minItemScore 应为 0.4125，实际 ${res.json.vectors.minItemScore}`);
 });
 
+await check('/status 在预膨胀的 FTS5 库上保持快速（F1/F2 回归）', async () => {
+  /* 批量 INSERT+DELETE 制造删除墓碑：旧实现对 docs 做 count(*)（全表扫墓碑），
+   * 这里断言新实现走 files 水位线、不因墓碑膨胀变慢或变大。 */
+  const db = store.db;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const ins = db.prepare(
+      'INSERT INTO docs(text, session_id, seq, kind, role, time) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const del = db.prepare('DELETE FROM docs WHERE rowid = ?');
+    for (let i = 0; i < 2000; i++) {
+      const info = ins.run(`膨胀 ${i} 墓碑 回收`, 'session-bloat', i, 'user/message', 'user', 1000 + i);
+      del.run(typeof info.lastInsertRowid === 'bigint' ? Number(info.lastInsertRowid) : info.lastInsertRowid);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  const began = Date.now();
+  const res = await call('/status');
+  const took = Date.now() - began;
+  assert.equal(res.status, 200);
+  assert.equal(res.json.docs, 3, 'docs 走 files 水位线之和，不因墓碑膨胀而变大');
+  assert.ok(took < 500, `/status 应快速返回，实际 ${took}ms`);
+
+  /* compact() 把墓碑清掉：rowid 复位、文件表口径不变 */
+  const result = store.compact();
+  assert.equal(result.ok, true, `compact 应成功：${result.error}`);
+  const maxRid = db.prepare('SELECT max(rowid) AS n FROM docs').get().n;
+  assert.ok(Number(maxRid) <= 10, `compact 后 max(rowid) 应复位，实际 ${maxRid}`);
+  const after = await call('/status');
+  assert.equal(after.json.docs, 3, 'compact 不改变存活文档口径');
+});
+
 await check('/vectors/sync 入队并真的建出向量', async () => {
   const res = await call('/vectors/sync', { method: 'POST', body: JSON.stringify({}) });
   assert.equal(res.status, 202);
@@ -232,7 +268,7 @@ await check('/workspaces 返回工作区、会话数与文档数', async () => {
   const work = res.json.workspaces.find((item) => item.cwd === 'C:\\work');
   assert.equal(work.sessions, 1);
   assert.equal(work.docs, 2);
-  assert.equal(work.updatedAt, 2000);
+  assert.ok(Number.isFinite(work.updatedAt) && work.updatedAt > 0, 'updatedAt（索引时刻）应为正数');
 });
 
 await check('/search 按工作区筛选（FTS total 与分组一起收窄）', async () => {

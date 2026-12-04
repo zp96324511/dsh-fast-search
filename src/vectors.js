@@ -65,6 +65,13 @@ export const DEFAULT_VECTORS = {
   timeoutMs: 120_000,
   queryCacheSize: 32,
   bootDelayMs: 8000,
+  /**
+   * 连续嵌入失败 N 次后自动暂停建库（0 = 关闭自动暂停）。
+   * yhzp 实测：bge 服务 2.8s/call 还偶发失败，失败的轮次会把 phase 顶回 embedding，
+   * 面板跟着 1.5s 轮询 /status，形成「远端慢 → 轮询密 → 宿主卡」的正反馈。
+   * 暂停后面板走 /vectors 轻量轮询 + 退避，远端恢复后由探活自动解停。
+   */
+  maxConsecutiveErrors: 5,
 };
 
 /** 定长 top-k 小顶堆：只保留分数最高的 k 条，避免对十万级分数做全排序。 */
@@ -570,6 +577,9 @@ export class VectorEngine {
     this.stopped = false;
     this.paused = false;
     this.docsTotalCache = { value: 0, at: 0 };
+    /* 连续失败计数：embedTexts 抛错 +1、成功清零；达到 maxConsecutiveErrors 自动暂停 */
+    this.consecutiveErrors = 0;
+    this.autoPaused = false;
     this.state = {
       phase: 'idle',
       scanned: 0,
@@ -694,7 +704,12 @@ export class VectorEngine {
   /** 暂停/恢复后台建库（不删数据）。 */
   setPaused(value) {
     this.paused = value === true;
-    if (this.paused === false) void this.sync().catch(() => {});
+    /* 手动恢复同时解除自动暂停（探活成功也会解停） */
+    if (this.paused === false) {
+      this.autoPaused = false;
+      this.consecutiveErrors = 0;
+      void this.sync().catch(() => {});
+    }
     return this.paused;
   }
 
@@ -763,6 +778,13 @@ export class VectorEngine {
     if (probe.ok !== true) {
       this.state.phase = 'error';
       throw new Error(String(probe.error ?? '嵌入服务不可用'));
+    }
+    /* 探活成功 = 远端恢复：解除自动暂停（手动 pause 不受影响），重新尝试建库 */
+    if (this.autoPaused) {
+      this.autoPaused = false;
+      this.paused = false;
+      this.consecutiveErrors = 0;
+      this.log('[fast-search] 嵌入服务探活成功，自动解除暂停');
     }
     await this.init();
     const vs = this.vs;
@@ -919,8 +941,20 @@ export class VectorEngine {
       } catch (err) {
         state.phase = 'error';
         this.lastError = String(err?.message ?? err);
+        /* F8 自动暂停：连续失败 ≥ maxConsecutiveErrors 就停，别让远端故障
+         * 把面板拖进「embedding × 高频轮询」的正反馈。 */
+        this.consecutiveErrors += 1;
+        const limitErrors = Math.max(0, Math.trunc(Number(this.config.maxConsecutiveErrors) || 0));
+        if (limitErrors > 0 && this.consecutiveErrors >= limitErrors) {
+          this.autoPaused = true;
+          this.paused = true;
+          this.lastError = `已自动暂停：连续 ${this.consecutiveErrors} 次嵌入失败（${this.lastError}）`;
+          this.log(`[fast-search] ${this.lastError}`);
+        }
         throw err;
       }
+      /* 成功一轮就把连败清零：间歇性超时不算持续故障 */
+      this.consecutiveErrors = 0;
       const rowsOut = [];
       for (let i = 0; i < slice.length; i++) {
         const group = slice[i];
@@ -1092,6 +1126,7 @@ export class VectorEngine {
       enabled: this.enabled,
       ready: this.ready,
       paused: this.paused,
+      autoPaused: this.autoPaused,
       url: this.config.url,
       model: this.config.model,
       dim: Number(this.config.dim) || 0,

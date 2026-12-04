@@ -566,6 +566,45 @@ await checkAsync('0.5.x 的 vec_chunks 老库自动迁移成内容表 + 引用�
   legacyStore.close();
 });
 
+/* ── 3.8 F8 自动暂停：连续嵌入失败 ≥ N 次自动 setPaused ────── */
+await checkAsync('连续失败 5 次后自动暂停，探活成功后自动恢复', async () => {
+  const failEngine = new VectorEngine({
+    store: store2,
+    config: { ...engineConfig, maxConsecutiveErrors: 5 },
+    embedder: new FakeEmbedder(),
+    log: () => {},
+  });
+  /* 直接对内部状态做断言太脆：把 #run 的嵌入路径换成必失败再数状态 */
+  failEngine.embedder.embedTexts = async () => { throw new Error('远端挂了'); };
+  failEngine.embedder.embedOne = async () => { throw new Error('远端挂了'); };
+  failEngine.embedder.probe = async () => ({ ok: true, dim: DIM, ms: 0 });
+  /* 先造一点缺失块：清掉 fileE 的向量（fileE 已在上面被删，改用 fileC） */
+  failEngine.vs = failEngine.vs ?? null;
+  await failEngine.init();
+  failEngine.vs.clear();
+  failEngine.consecutiveErrors = 0;
+  try {
+    await failEngine.sync();
+    assert.ok(false, 'sync 应该因嵌入失败而抛错');
+  } catch { /* 预期抛错 */ }
+  /* 失败 1 < 5：不该自动暂停 */
+  assert.equal(failEngine.paused, false, '第 1 次失败不该自动暂停');
+  for (let round = 2; round <= 5; round++) {
+    try {
+      await failEngine.sync();
+    } catch { /* 预期抛错 */ }
+    if (round < 5) assert.equal(failEngine.paused, false, `第 ${round} 次失败不该自动暂停`);
+  }
+  assert.equal(failEngine.paused, true, '第 5 次失败应自动暂停');
+  assert.equal(failEngine.autoPaused, true, 'autoPaused 标记应置位');
+  assert.match(failEngine.lastError, /已自动暂停/, `lastError 应说明自动暂停，实际：${failEngine.lastError}`);
+  /* 探活成功 → 下一轮 sync 自动解停 */
+  failEngine.embedder.embedTexts = async (texts) => texts.map(fakeVector);
+  await failEngine.sync();
+  assert.equal(failEngine.autoPaused, false, '探活成功后应自动解除暂停');
+  assert.equal(failEngine.paused, false, '解停后 paused 归位');
+});
+
 /* ── 4. 换模型整库作废 ────────────────────────────────────── */
 await checkAsync('换模型后旧向量作废并重建', async () => {
   store2.close();

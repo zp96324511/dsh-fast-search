@@ -253,6 +253,9 @@ window.__ModuleLoader__.load({
      * ------------------------------------------------------------------ */
     /** 探到的可用前缀（`''` 表示根路径），`null` 表示还没探过。 */
     let apiBase = null;
+    /** 探测的进行中 promise（去重）+ 最近一次探测拿到的 /status 载荷（复用省一次往返）。 */
+    let probeInflight = null;
+    let lastProbe = { status: null, at: 0 };
     /** 子路径部署时的候选，如 `/study-win10`。 */
     const baseCandidates = () => {
       const list = [''];
@@ -286,12 +289,18 @@ window.__ModuleLoader__.load({
     /** 按已知前缀请求；前缀未知或失效时重新探测一次。 */
     async function request(path, init) {
       if (apiBase === null) await probeBase();
+      /* 前缀刚探明时，/status 直接复用探测载荷（<2 s 内），省掉一次额外的 /status 往返。 */
+      if (path === '/status' && init?.method === 'GET' && lastProbe.status !== null
+          && Date.now() - lastProbe.at < 2000) {
+        return lastProbe.status;
+      }
       try {
         return await rawRequest(apiBase ?? '', path, init);
       } catch (error) {
         /* 404/502 往往意味着前缀猜错了（换部署方式），重探一次再试。 */
         if (error.status === 404 || error.status === 502) {
           apiBase = null;
+          lastProbe = { status: null, at: 0 };
           await probeBase();
           return rawRequest(apiBase ?? '', path, init);
         }
@@ -299,18 +308,29 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** 探测可用前缀：并发调用共享同一 in-flight 探测；探测顺带拿到的 /status 记到 lastProbe。 */
     async function probeBase() {
-      for (const base of baseCandidates()) {
+      if (probeInflight) return probeInflight;
+      probeInflight = (async () => {
         try {
-          const status = await rawRequest(base, '/status', { method: 'GET' });
-          if (status && typeof status === 'object' && 'docs' in status) {
-            apiBase = base;
-            return status;
+          for (const base of baseCandidates()) {
+            try {
+              const status = await rawRequest(base, '/status', { method: 'GET' });
+              if (status && typeof status === 'object' && 'docs' in status) {
+                apiBase = base;
+                lastProbe = { status, at: Date.now() };
+                return status;
+              }
+            } catch { /* 换下一个候选 */ }
           }
-        } catch { /* 换下一个候选 */ }
-      }
-      apiBase = '';
-      throw new Error('unreachable');
+          apiBase = '';
+          lastProbe = { status: null, at: 0 };
+          throw new Error('unreachable');
+        } finally {
+          probeInflight = null;
+        }
+      })();
+      return probeInflight;
     }
 
     const searchApi = (payload) => request('/search', {
@@ -321,6 +341,9 @@ window.__ModuleLoader__.load({
     const workspaceApi = () => request('/workspaces', { method: 'GET' });
 
     const statusApi = () => request('/status', { method: 'GET' });
+
+    /* 轻量语义进度查询（/vectors，不碰 FTS 统计），embedding 期间用它轮询以省宿主压力。 */
+    const vectorsApi = () => request('/vectors', { method: 'GET' });
 
     const reindexApi = () => request('/reindex', { method: 'POST', body: '{}' });
 
@@ -1006,6 +1029,9 @@ window.__ModuleLoader__.load({
       const inputRef = useRef(null);
       const abortRef = useRef(null);
       const seqRef = useRef(0);
+      /* 语义轮询退避：连续无语义进度变化时把 /vectors 轮询间隔从 1.5s 拉大到 15s。
+       * 新增 hook 排在所有旧 hook 之后（client-smoke 的 React 桩按下标预置状态）。 */
+      const pollBackoffRef = useRef({ stale: 0 });
 
       /* 升级/重启的计时器放进模块级对象：面板被卸载（去看了会话）也不能把重启轮询带走。 */
       function watchJob() {
@@ -1129,14 +1155,33 @@ window.__ModuleLoader__.load({
         return () => { alive = false; };
       }, []);
 
-      /* 建索引期间轮询进度（全文对账或语义建库都算）。 */
+      /* 建索引期间轮询进度（全文对账或语义建库都算）。
+       * 全文对账（indexRunning）短促，走 /status 一并拿 index 与 vectors 进度；
+       * embedding 阶段可能持续很久（远端慢），改走轻量的 /vectors（不碰 FTS 统计），
+       * 并把结果并入 status.vectors。连续 5 次 progress 无变化就把间隔从 1.5s 退到 15s，
+       * 一有变化立即回到 1.5s——这是防「长时间 embedding × 高频轮询」正反馈的关键。 */
       useEffect(() => {
         const indexing = indexRunning(status);
         const embedding = status?.vectors?.progress?.phase === 'embedding';
-        if (!indexing && !embedding) return undefined;
+        if (!indexing && !embedding) {
+          pollBackoffRef.current.stale = 0;
+          return undefined;
+        }
+        const prevProgress = status?.vectors?.progress;
+        const interval = embedding && pollBackoffRef.current.stale >= 5 ? 15000 : 1500;
         const handle = setTimeout(() => {
-          statusApi().then(setStatus).catch(() => {});
-        }, 1500);
+          if (indexing) {
+            statusApi().then(setStatus).catch(() => {});
+          } else {
+            vectorsApi().then((v) => {
+              const nowP = v?.progress ?? {};
+              const unchanged = nowP.chunks === prevProgress?.chunks
+                && nowP.phase === prevProgress?.phase;
+              pollBackoffRef.current.stale = unchanged ? pollBackoffRef.current.stale + 1 : 0;
+              setStatus((prev) => ({ ...prev, vectors: { ...(prev?.vectors ?? {}), ...v } }));
+            }).catch(() => {});
+          }
+        }, interval);
         return () => clearTimeout(handle);
       }, [status]);
 

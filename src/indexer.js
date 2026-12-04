@@ -5,7 +5,8 @@
  * - 全量 5,408 文件约 24s，但**200 个最大文件就占 83.6MB**，其余 5,200 个是几百字节
  *   的空壳（0 文档）。所以增量扫描的成本几乎全在"判断要不要重解"上，用
  *   `size + mtime` 水位线（files 表）直接跳过。
- * - 会话日志只追加不改写，因此文件一变就**整文件重解**（单文件 1–3ms），不做行级 diff。
+ * - 会话日志只追加不改写：文件变大时走**追加式索引**（只 INSERT 新增文档，不 DELETE
+ *   前缀），文件变小/重写时整文件重解兜底（单文件 1–3ms）。
  * - 每个文件一个事务，中途失败只丢这一个文件，索引不会半残。
  * - 解索引期间每 20 个文件让出一次事件循环：宿主是单线程，不能让面板卡住。
  */
@@ -47,6 +48,7 @@ export class Indexer {
     this.queued = new Set();
     this.running = null;
     this.pending = false;
+    this.compacted = false;
     this.state = {
       phase: 'idle',
       done: 0,
@@ -107,6 +109,32 @@ export class Indexer {
     if (!force) {
       const known = this.store.fileState().get(file);
       if (known && known.size === size && known.mtimeMs === mtimeMs) return 'skipped';
+      /* 追加式索引：会话日志严格只追加（下面 docs 光标的依据），文件变大且已知
+       * docs 水位线时，只把新增的尾部文档 INSERT 进去，**不 DELETE 前缀**——
+       * FTS5 的删除只写墓碑，高频追加下整文件重灌会让墓碑膨胀到 9.8 倍
+       * （740MB 库的成因）。文件变小 = 日志轮转/重写，退回整文件 replace。 */
+      if (known && size > known.size && Number.isFinite(known.docs)) {
+        let buf;
+        try {
+          buf = await readFile(file);
+        } catch {
+          return 'missing';
+        }
+        const decoded = decodeSessionFile(buf, { cap: this.cap });
+        if (decoded.header?.id && decoded.docs.length >= known.docs) {
+          this.store.appendDocs(file, {
+            size,
+            mtimeMs,
+            header: decoded.header,
+            title: decoded.title,
+            skipDocs: known.docs,
+            docs: decoded.docs.slice(known.docs),
+          });
+          this.onIndexed(file);
+          return 'indexed';
+        }
+        /* 解码结果与水位线对不上（前缀变了/老水位线没有 header）：退回 replace 兜底 */
+      }
     }
 
     let buf;
@@ -241,6 +269,21 @@ export class Indexer {
 
     /* 大写入会把 WAL 撑到几十 MB，收尾时截断，别让磁盘上留一份主库副本 */
     if (this.state.indexed > 0 || this.state.removed > 0) this.store.checkpoint();
+
+    /* 一次性空间回收：只在**首轮**对账全部成功后做（problems === 0 且此前从未跑过）。
+     * 0.6.x 时代的「整文件重灌」把 FTS5 段撑到 9.8 倍墓碑（740MB 库），optimize+VACUUM
+     * 能把它清回 200–250MB。VACUUM 独占锁库，首轮对账后正好是宿主最闲的时刻；
+     * 跑过一次就不再做——F6 的追加式索引已断掉墓碑的增量来源。 */
+    if (this.state.indexed > 0 && problems.length === 0 && !this.compacted) {
+      this.compacted = true;
+      const result = this.store.compact();
+      if (result.ok) {
+        this.log('[fast-search] 首轮对账后已做一次空间回收（optimize + VACUUM）');
+      } else {
+        this.log(`[fast-search] 空间回收失败（下轮启动再试）：${result.error}`);
+        this.compacted = false;
+      }
+    }
 
     this.state.phase = 'idle';
     this.state.finishedAt = Date.now();

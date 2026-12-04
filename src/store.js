@@ -199,6 +199,9 @@ export class Store {
           'ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms, ' +
           'session_id = excluded.session_id, docs = excluded.docs, indexed_at = excluded.indexed_at',
       ),
+      addFileSize: db.prepare(
+        'UPDATE files SET size = ?, mtime_ms = ?, docs = docs + ?, indexed_at = ? WHERE path = ?',
+      ),
       delFile: db.prepare('DELETE FROM files WHERE path = ?'),
       upsertSession: db.prepare(
         'INSERT INTO sessions(session_id, cwd, created_at, title, updated_at) VALUES (?, ?, ?, ?, ?) ' +
@@ -207,7 +210,10 @@ export class Store {
           'title = COALESCE(excluded.title, sessions.title), updated_at = excluded.updated_at',
       ),
       allFiles: db.prepare('SELECT path, size, mtime_ms FROM files'),
-      countDocs: db.prepare('SELECT count(*) AS n FROM docs'),
+      /* 文档总数走 files 表的 docs 水位线求和（B-tree，649 行），而不是 FTS5 的
+       * count(*)：后者要扫全表 + 上百万条删除墓碑，冷 2.5s / 热 0.36s。files.docs 在
+       * replaceFile / appendDocs 时逐文件维护、removeFile 时删行，口径与 FTS 存活文档一致。 */
+      sumFileDocs: db.prepare('SELECT COALESCE(sum(docs), 0) AS n FROM files'),
       countSessions: db.prepare('SELECT count(*) AS n FROM sessions'),
       countFiles: db.prepare('SELECT count(*) AS n FROM files'),
       hits: db.prepare(
@@ -224,14 +230,16 @@ export class Store {
       ),
       /* 工作区筛选：面板传的是 sessions.cwd 的原值，Windows 盘符/路径大小写不敏感 */
       sessionIdsByCwd: db.prepare('SELECT session_id FROM sessions WHERE cwd = ? COLLATE NOCASE'),
-      /* 工作区下拉列表：分开取「会话 → cwd」与「每条会话的消息数/最近时间」再在 JS 合并。
-       * 不能在一条 SQL 里 LEFT JOIN docs：FTS5 的 session_id 是 UNINDEXED，5k 会话 × 56k 文档
-       * 会退化成 3 亿次比较（实测超过 3 分钟），分组聚合后只有 5k 行要 join。 */
+      /* 工作区下拉列表：分开取「会话元数据」与「每会话文档数」再在 JS 合并。
+       * 两条都是 B-tree 小表（sessions / files），**不碰 FTS5 的 docs 全表**——后者
+       * session_id 是 UNINDEXED，全表聚合随墓碑膨胀会越扫越慢（0.6 里 0.4–0.6s 起）。
+       * sessions.updated_at 是索引时刻（replaceFile/appendDocs 写 Date.now()），
+       * 故 updatedAt 语义为「最后索引时间」而非「最后一条消息时间」（见 0.7.0 变更记录）。 */
       workspaceSessions: db.prepare(
-        "SELECT session_id, cwd FROM sessions WHERE cwd IS NOT NULL AND cwd <> ''",
+        "SELECT session_id, cwd, updated_at FROM sessions WHERE cwd IS NOT NULL AND cwd <> ''",
       ),
-      workspaceTotals: db.prepare(
-        'SELECT session_id, count(*) AS docs, max(time) AS updated_at FROM docs ' +
+      workspaceDocsBySession: db.prepare(
+        'SELECT session_id, SUM(docs) AS docs FROM files ' +
           'WHERE session_id IS NOT NULL GROUP BY session_id',
       ),
       /* 语义索引用：按事件类型遍历（新的会话文件优先，先让最近的对话可被语义召回） */
@@ -335,7 +343,7 @@ export class Store {
   fileState() {
     const map = new Map();
     for (const row of this.st.allFiles.iterate()) {
-      map.set(row.path, { size: row.size, mtimeMs: row.mtime_ms });
+      map.set(row.path, { size: row.size, mtimeMs: row.mtime_ms, docs: row.docs });
     }
     return map;
   }
@@ -388,6 +396,49 @@ export class Store {
     return docs.length;
   }
 
+  /**
+   * 追加式写入：**只 INSERT 新增文档，不 DELETE 前缀**——FTS5 的删除只写墓碑，
+   * 高频追加会话若每次整文件重灌，rowid 会从 17.6 万涨到 191 万（9.8 倍墓碑冗余，
+   * 740MB 库就是这么来的）。前提：会话日志严格只追加（indexer 的既有假设），前缀
+   * 文档数稳定，所以「已索引 N 条」的水位线可以充当文档光标。
+   * 单事务；水位线与会话元数据同步前移。
+   *
+   * @param {string} path
+   * @param {{ size: number, mtimeMs: number, header: any, title: string | null,
+   *           skipDocs: number,
+   *           docs: Array<{ seq: number, kind: string, role: string, time: number, text: string }> }} payload
+   *   `skipDocs` 是已入库的前缀文档数；`docs` 只含新增部分。
+   * @returns {number} 追加写入的文档数
+   */
+  appendDocs(path, { size, mtimeMs, header, title, skipDocs, docs }) {
+    const sessionId = header?.id ?? null;
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const doc of docs) {
+        const info = this.st.insDoc.run(
+          cjkSpace(doc.text),
+          sessionId,
+          doc.seq,
+          doc.kind,
+          doc.role,
+          doc.time,
+        );
+        const rid = typeof info.lastInsertRowid === 'bigint' ? Number(info.lastInsertRowid) : info.lastInsertRowid;
+        this.st.insPath.run(path, rid);
+      }
+      this.st.addFileSize.run(size, mtimeMs, docs.length, now, path);
+      if (sessionId) {
+        this.st.upsertSession.run(sessionId, header?.cwd ?? null, header?.createdAt ?? null, title, now);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return docs.length;
+  }
+
   /** 文件已消失：只清索引，保留 sessions 行（历史仍可在结果里显示）。 */
   removeFile(path) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -416,9 +467,31 @@ export class Store {
     this.#prepare();
   }
 
+  /**
+   * 一次性空间回收：合并 FTS5 段（清掉 0.6.x 时代累积的删除墓碑）再 VACUUM。
+   * 740MB 的膨胀库实测可回落到 200–250MB，max(rowid) 归零，count(*) 回到毫秒级。
+   * `optimize` 在 FTS5 内部自带事务；**VACUUM 不能放进 BEGIN IMMEDIATE**（SQLite 限制），
+   * 所以这里不手动开事务，全程独占锁、短暂锁库——只在空闲期调用。
+   * @returns {{ ok: boolean, error?: string }}
+   */
+  compact() {
+    try {
+      this.db.exec("INSERT INTO docs(docs) VALUES ('optimize')");
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      this.db.exec('VACUUM');
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err?.message ?? err) };
+    }
+  }
+
   stats() {
+    /* docs 不再对 FTS5 做 count(*)：那是全表遍历，墓碑越多越慢（740MB 库冷 2.5s）。
+     * 改走 files 表的 docs 水位线求和——每文件计数在 replaceFile/appendDocs 时维护、
+     * removeFile 时删行，与 FTS 存活文档同口径，且是 649 行的 B-tree，毫秒级。
+     * sessions / files 本就是普通表，保持原样。 */
     return {
-      docs: this.st.countDocs.get().n,
+      docs: this.st.sumFileDocs.get().n,
       sessions: this.st.countSessions.get().n,
       files: this.st.countFiles.get().n,
     };
@@ -426,17 +499,17 @@ export class Store {
 
   /**
    * 工作区（项目）列表，供面板筛选下拉用。
-   * 按「最近一条消息的时间」倒序——用户最可能想找刚聊过的项目。
+   * 按「最后索引时间」（sessions.updated_at）倒序——最近被索引的项目通常最活跃。
+   * 文档数走 files 表 docs 水位线求和，updatedAt 走 sessions 表的索引时刻，
+   * 两者都是 B-tree 小表，不随 FTS5 墓碑膨胀退化（0.7.0 变更：updatedAt 语义由
+   * 「最后一条消息时间」改为「最后索引时间」，下拉排序用途可接受）。
    * @returns {Array<{ cwd: string, sessions: number, docs: number, updatedAt: number }>}
    */
   workspaces() {
-    /** @type {Map<string, { docs: number, updatedAt: number }>} */
-    const totals = new Map();
-    for (const row of this.st.workspaceTotals.all()) {
-      totals.set(row.session_id, {
-        docs: Number(row.docs) || 0,
-        updatedAt: Number(row.updated_at) || 0,
-      });
+    /** @type {Map<string, number>} */
+    const docsBySession = new Map();
+    for (const row of this.st.workspaceDocsBySession.all()) {
+      docsBySession.set(row.session_id, Number(row.docs) || 0);
     }
 
     /** @type {Map<string, { cwd: string, sessions: number, docs: number, updatedAt: number }>} */
@@ -448,13 +521,11 @@ export class Store {
         byCwd.set(row.cwd, item);
       }
       item.sessions += 1;
-      const agg = totals.get(row.session_id);
-      if (agg !== undefined) {
-        item.docs += agg.docs;
-        if (agg.updatedAt > item.updatedAt) item.updatedAt = agg.updatedAt;
-      }
+      item.docs += docsBySession.get(row.session_id) ?? 0;
+      const updated = Number(row.updated_at) || 0;
+      if (updated > item.updatedAt) item.updatedAt = updated;
     }
-    /* 只剩会话元数据、文档都已删除的工作区不放进下拉：选了也搜不到东西。 */
+    /* 只剩会话元数据、文档数为 0 的工作区不放进下拉：选了也搜不到东西。 */
     return [...byCwd.values()]
       .filter((item) => item.docs > 0)
       .sort((a, b) => b.updatedAt - a.updatedAt);

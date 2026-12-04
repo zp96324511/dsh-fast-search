@@ -200,17 +200,17 @@ await check('/status 在预膨胀的 FTS5 库上保持快速（F1/F2 回归）',
   assert.equal(res.json.docs, 3, 'docs 走 files 水位线之和，不因墓碑膨胀而变大');
   assert.ok(took < 2000, `/status 不应走整库扫描，实际 ${took}ms`);
 
-  /* compact() 把墓碑清掉：先记录诊断信息（远端 CI 不方便看日志，走注解） */
+  /* compact() 把墓碑清掉：先记录诊断信息（失败时随 ::error:: 注解一起带出去） */
   const beforeMax = db.prepare('SELECT max(rowid) AS n FROM docs').get().n;
   const beforeFree = db.prepare('PRAGMA freelist_count').get().freelist_count;
   const result = store.compact();
   const afterMax = db.prepare('SELECT max(rowid) AS n FROM docs').get().n;
   const afterFree = db.prepare('PRAGMA freelist_count').get().freelist_count;
-  process.stdout.write(
-    `::notice::compact diag ok=${result.ok} err=${result.error ?? ''} `
-    + `maxRowid=${beforeMax}->${afterMax} freelist=${beforeFree}->${afterFree}\n`,
+  assert.equal(
+    result.ok,
+    true,
+    `compact 应成功：${result.error}（maxRowid ${beforeMax}→${afterMax}，freelist ${beforeFree}→${afterFree}）`,
   );
-  assert.equal(result.ok, true, `compact 应成功：${result.error}`);
   /* VACUUM 之后 freelist 一定是 0（整库重建）；这是 compact 真的跑过的确定性证据 */
   assert.equal(Number(afterFree), 0, `VACUUM 后 freelist 应为 0，实际 ${afterFree}`);
   const after = await call('/status');

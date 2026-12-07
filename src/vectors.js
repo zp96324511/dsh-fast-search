@@ -580,6 +580,10 @@ export class VectorEngine {
     /* 连续失败计数：embedTexts 抛错 +1、成功清零；达到 maxConsecutiveErrors 自动暂停 */
     this.consecutiveErrors = 0;
     this.autoPaused = false;
+    /* 自动暂停后的低频探活计时器（自愈）：见 #healTick，与 start() 的兜底轮次互不影响 */
+    this.healTimer = null;
+    /* 最近一轮完成的建库：面板空闲时显示「最近同步 · n 秒前 +m 块」，不必靠轮询撞见 building 阶段 */
+    this.lastRound = null;
     this.state = {
       phase: 'idle',
       scanned: 0,
@@ -654,7 +658,9 @@ export class VectorEngine {
     return this;
   }
 
-  /** 探活：确认地址/鉴权/维度，顺便校准配置里的维度（服务端说了算）。 */
+  /** 探活：确认地址/鉴权/维度，顺便校准配置里的维度（服务端说了算）。
+   * 只缓存成功结果——失败也缓存会把「远端还没恢复」冻死在内存里，
+   * 下一次（包括自愈探活）都会直接命中缓存短路，恢复就永远等不到了。 */
   async probe() {
     if (this.embedder === null) return { ok: false, error: '未配置嵌入服务' };
     if (this.probeResult !== null) return this.probeResult;
@@ -666,10 +672,10 @@ export class VectorEngine {
         this.vs = null; // 下一轮 init 用新维度重建，meta 不符会清空旧向量
         this.ready = false;
       }
+      this.probeResult = result;
     } else {
       this.lastError = result.error ?? '探活失败';
     }
-    this.probeResult = result;
     return result;
   }
 
@@ -699,6 +705,38 @@ export class VectorEngine {
     this.timer = null;
     if (this.flushTimer !== null) clearTimeout(this.flushTimer);
     this.flushTimer = null;
+    this.#stopHeal();
+  }
+
+  /**
+   * F8 自愈（0.7.2 修复）：自动暂停后，原实现里 sweep 定时器跳过 paused、
+   * 队列只攒路径不触发，**全流程再没有任何路径调用 sync()**——探活又只在
+   * `#run` 开头做，于是「探活成功自动恢复」永远轮不到执行，只能重启宿主或手动 sync。
+   *
+   * 修法：自动暂停当场起一个 healTimer，每 60s 空探活一次（不切块、不扫库）；
+   * 探活成功即解停并补一轮 sync。手动 pause（`autoPaused === false`）不打扰。
+   */
+  #startHeal() {
+    if (this.healTimer !== null) return;
+    this.healTimer = setInterval(() => {
+      void (async () => {
+        const probe = await this.probe();
+        if (probe.ok !== true || this.stopped) return;
+        clearInterval(this.healTimer);
+        this.healTimer = null;
+        this.autoPaused = false;
+        this.paused = false;
+        this.consecutiveErrors = 0;
+        this.log('[fast-search] 嵌入服务探活成功，自动解除暂停');
+        void this.sync().catch(() => {});
+      })();
+    }, 60_000);
+    this.healTimer.unref?.();
+  }
+
+  #stopHeal() {
+    if (this.healTimer !== null) clearInterval(this.healTimer);
+    this.healTimer = null;
   }
 
   /** 暂停/恢复后台建库（不删数据）。 */
@@ -950,6 +988,9 @@ export class VectorEngine {
           this.paused = true;
           this.lastError = `已自动暂停：连续 ${this.consecutiveErrors} 次嵌入失败（${this.lastError}）`;
           this.log(`[fast-search] ${this.lastError}`);
+          /* 自愈：暂停后再也没有 sync 会跑，探活也就轮不到——起 healTimer 低频探活，
+           * 成功即解停（见 #startHeal）。 */
+          this.#startHeal();
         }
         throw err;
       }
@@ -987,6 +1028,18 @@ export class VectorEngine {
 
     state.phase = this.paused ? 'paused' : 'idle';
     state.finishedAt = Date.now();
+    /* 最近一轮快照：面板空闲时显示「最近同步 · n 秒前 +m 块」。
+     * 只记真正写入了新块的轮次——纯对账的空轮不更新，免得时间戳一直被
+     * 30 分钟兜底轮刷成「刚刚」却 +0 块，看着像在建库其实没干活。 */
+    if (embedded + reusedRefs > 0) {
+      this.lastRound = {
+        at: state.finishedAt,
+        chunks: embedded + reusedRefs,
+        newChunks: embedded,
+        ms: state.finishedAt - started,
+        live: vs.live,
+      };
+    }
     /* 一轮写了很多块就顺手收一下 WAL：全量建库是 17k 行 × 1KB，-wal 会长到二十几 MB */
     if (embedded >= 500) {
       try {
@@ -1113,7 +1166,9 @@ export class VectorEngine {
       docsCovered = seen.size;
     }
     const now = Date.now();
-    if (now - this.docsTotalCache.at > 10_000) {
+    /* docsTotal 的计数要扫 FTS 表，缓存 TTL 提到 60s：面板空闲时 30s 一次的
+     * 低频刷新不该每次都顶穿缓存（旧 10s 会让每次轮询都变成一次全表 count）。 */
+    if (now - this.docsTotalCache.at > 60_000) {
       let total = 0;
       try {
         total = this.store.countDocsForKinds(this.kindsJson).n;
@@ -1143,6 +1198,8 @@ export class VectorEngine {
       docsCovered,
       docsTotal: this.docsTotalCache.value,
       progress: { ...this.state },
+      /* 最近一轮完成的建库（null = 尚未跑过有产出的轮次）：面板显示「最近同步」用。 */
+      lastRound: this.lastRound === null ? null : { ...this.lastRound },
       lastError: this.lastError,
       stats: this.embedder === null ? null : { ...this.embedder.stats },
     };

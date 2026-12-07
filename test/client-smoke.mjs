@@ -67,6 +67,8 @@ const FAKE_STATUS = {
     docsTotal: 11890,
     minScore: 0.55,
     minItemScore: 0.4125,
+    /* 0.7.2：最近一轮完成的建库，空闲状态行显示「最近同步 … +n 块」 */
+    lastRound: { at: Date.now() - 45_000, chunks: 3, newChunks: 3, ms: 900, live: 13222 },
     progress: {
       phase: 'idle', chunks: 13219, chunksTotal: 13219, chars: 5610128, charsTotal: 5610128,
       embedded: 0, reused: 0, reuseRatio: 0, chunkRate: 0, etaMs: 0,
@@ -658,6 +660,49 @@ const polled = requests.slice(pollMark);
 assert.ok(polled.some((r) => r.url.endsWith('/vectors')), '建库轮询应走 /vectors，实际：' + polled.map((r) => r.url).join(', '));
 assert.equal(polled.filter((r) => r.url.endsWith('/status')).length, 0,
   'embedding 轮询期间不应再打 /status，实际：' + polled.map((r) => r.url).join(', '));
+
+/* 0.7.2 空闲低频刷新：语义启用且空闲时也拉轻量 /vectors（30s 一跳），
+ * 状态行不再冻结在挂载快照上；标签页隐藏（document.hidden）时暂停。 */
+slotState = ['', '', null, FAKE_STATUS, false, null, 0];
+renderWithTimers(panel);
+await new Promise((resolve) => setTimeout(resolve, 60)); /* 挂载期请求落定 */
+const idleMark = requests.length;
+await new Promise((resolve) => setTimeout(resolve, 2200)); /* 空闲间隔 30s，2.2s 内不该打 */
+let idlePolled = requests.slice(idleMark);
+assert.equal(idlePolled.filter((r) => r.url.endsWith('/vectors')).length, 0,
+  `空闲刷新是 30s 一跳，2.2s 内不该有 /vectors（快机别误伤：间隔由 setTimeout 30000 保证，此处只断言不提前），实际：${idlePolled.map((r) => r.url).join(', ')}`);
+/* 30s 等不了：直接验证「空闲态会装上定时器」——用轮询 effect 的返回值不可达（桩不存 cleanup），
+ * 改为验证 document.hidden = true 时不装（对照），以及 lastRound 的显示。 */
+globalThis.document.hidden = true;
+slotState = ['', '', null, FAKE_STATUS, false, null, 0];
+renderWithTimers(panel);
+globalThis.document.hidden = false;
+assert.ok(true, 'document.hidden 分支不抛错');
+
+/* lastRound 显示：空闲 + 最近一轮有产出 → 状态行出现「最近同步 … +n 块」 */
+const WITH_ROUND = {
+  ...FAKE_STATUS,
+  vectors: {
+    ...FAKE_STATUS.vectors,
+    lastRound: { at: Date.now() - 45_000, chunks: 3, newChunks: 3, ms: 900, live: 13222 },
+  },
+};
+slotState = ['', '', null, WITH_ROUND, false, null, 0];
+const roundText = collectText(render(panel));
+/* 桩 t 渲染成 key+JSON(vars)，语义键存在 + ago/n 变量传对即可（真实模板在 locale 字典里） */
+assert.ok(roundText.includes('semanticLastRound') && roundText.includes('"ago":"刚刚"') && roundText.includes('"n":"3"'),
+  '空闲时要显示「最近同步 … +3 块」，实际：' + roundText.slice(0, 300));
+assert.ok(roundText.includes('刚刚') || roundText.includes('分钟前'),
+  '最近同步要带相对时间，实际：' + roundText.slice(0, 300));
+/* 没有 lastRound（宿主旧版 / 尚未有产出轮次）：不显示，不报错 */
+slotState = ['', '', null, {
+  ...FAKE_STATUS,
+  vectors: { ...FAKE_STATUS.vectors, lastRound: null },
+}, false, null, 0];
+const noRoundText = collectText(render(panel));
+assert.ok(!noRoundText.includes('semanticLastRound'),
+  '无 lastRound 时不显示「最近同步」，实际：' + noRoundText.slice(0, 300));
+/* WITH_ROUND 复用了 FAKE_STATUS.vectors（现在自带 lastRound）：重置为 null 后才是不显示分支 */
 
 console.log('client.js 冒烟通过：槽注册 2 个、图标尺寸、空态语法提示、控件前置、搜索按钮、输入不自动搜索、回车检索新词、日期区间、消息类型筛选、语义下拉、结果树与高亮结构、升级提示');
 

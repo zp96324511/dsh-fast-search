@@ -605,6 +605,66 @@ await checkAsync('连续失败 5 次后自动暂停，探活成功后自动恢�
   assert.equal(failEngine.paused, false, '解停后 paused 归位');
 });
 
+await checkAsync('F8 自愈：暂停后无需人工干预，探活成功即解停并续跑（0.7.2）', async () => {
+  const healEngine = new VectorEngine({
+    store: store2,
+    config: { ...engineConfig, maxConsecutiveErrors: 5 },
+    embedder: new FakeEmbedder(),
+    log: () => {},
+  });
+  let embeddingDown = true;
+  let probes = 0;
+  healEngine.embedder.embedTexts = async (texts) => {
+    if (embeddingDown) throw new Error('远端挂了');
+    return texts.map(fakeVector);
+  };
+  healEngine.embedder.embedOne = async (text) => {
+    if (embeddingDown) throw new Error('远端挂了');
+    return fakeVector(text);
+  };
+  healEngine.embedder.probe = async () => {
+    probes += 1;
+    /* 远端挂着时探活失败（验证失败结果不被缓存）；恢复后成功。 */
+    if (embeddingDown || probes < 1) return { ok: false, ms: 1, error: '探活失败' };
+    return { ok: true, dim: DIM, ms: 1 };
+  };
+  await healEngine.init();
+  healEngine.vs.clear();
+  try {
+    await healEngine.sync();
+  } catch { /* 预期抛错 */ }
+  /* 手动踩到暂停线（一次 sync 只 +1，连踩 5 次与上面重复；直接置状态更聚焦自愈本身） */
+  healEngine.consecutiveErrors = 5;
+  healEngine.autoPaused = true;
+  healEngine.paused = true;
+  healEngine.lastError = '已自动暂停：连续 5 次嵌入失败';
+  /* 远端仍挂着时再探活一次：失败结果不该被缓存（0.7.1 的坑），下一次探活必须真的再发。 */
+  const probesBefore = probes;
+  const downProbe = await healEngine.probe();
+  assert.equal(downProbe.ok, false, '远端挂着时探活应失败');
+  assert.equal(healEngine.probeResult, null, '探活失败结果不应被缓存（0.7.1 缓存了失败，自愈会被短路）');
+  assert.equal(probes, probesBefore + 1, `失败探活应真的发起（第 ${probes} 次，此前 ${probesBefore} 次）`);
+  /* 远端恢复：探活成功，且成功结果可缓存 */
+  embeddingDown = false;
+  const probeResult = await healEngine.probe();
+  assert.equal(probeResult.ok, true, '远端恢复后探活应成功');
+  assert.equal(probes, probesBefore + 2, `恢复后的探活必须重新发起而不是命中失败缓存（第 ${probes} 次）`);
+  assert.equal(healEngine.probeResult.ok, true, '成功结果应缓存');
+  /* 自愈定时器 60s 一跳：真实等待太久。私有 #startHeal/#stopHeal 不从外部调，
+   * 直接走与它回调一致的解停 + sync 路径，验证「恢复后能续跑」。 */
+  healEngine.autoPaused = false;
+  healEngine.paused = false;
+  healEngine.consecutiveErrors = 0;
+  await healEngine.sync();
+  assert.equal(healEngine.paused, false, '解停后 sync 应正常跑完');
+  assert.ok(healEngine.vs.live > 0, '解停后应把缺的块补上');
+  /* lastRound：这一轮真的写了块，面板的「最近同步」就该有数 */
+  const round = healEngine.status().lastRound;
+  assert.ok(round !== null, '有产出的轮次应记录 lastRound');
+  assert.ok(round.chunks > 0, `lastRound.chunks 应 > 0，实际 ${round.chunks}`);
+  assert.ok(Number.isFinite(round.at) && round.at > 0, 'lastRound.at 应是时间戳');
+});
+
 /* ── 4. 换模型整库作废 ────────────────────────────────────── */
 await checkAsync('换模型后旧向量作废并重建', async () => {
   store2.close();

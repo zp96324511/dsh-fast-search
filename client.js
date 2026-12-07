@@ -102,6 +102,7 @@ window.__ModuleLoader__.load({
         semanticUnique: '唯一 {n}',
         semanticRate: '{n} 块/秒',
         semanticReuse: '复用 {pct}%',
+        semanticLastRound: '最近同步 {ago} +{n} 块',
         semanticBadge: '语义',
         semanticBothBadge: '全文+语义',
         semanticThreshold: '阈值 {value}',
@@ -204,6 +205,7 @@ window.__ModuleLoader__.load({
         semanticUnique: '{n} unique',
         semanticRate: '{n} blk/s',
         semanticReuse: 'reused {pct}%',
+        semanticLastRound: 'last sync {ago} +{n} blocks',
         semanticBadge: 'semantic',
         semanticBothBadge: 'FTS+semantic',
         semanticThreshold: 'threshold {value}',
@@ -401,6 +403,16 @@ window.__ModuleLoader__.load({
     function vecEmbedding(progress) {
       if (progress === null || progress === undefined) return false;
       return progress.phase === 'embedding' || progress.phase === 'scanning';
+    }
+
+    /** 最近一轮的相对时间：比 fmtTime 更短——状态行里要跟其他指标挤一行。 */
+    function fmtAgo(ms) {
+      const diff = Date.now() - Number(ms);
+      if (!Number.isFinite(diff) || diff < 0) return '';
+      if (diff < 60_000) return '刚刚';
+      if (diff < 3_600_000) return `${Math.max(1, Math.floor(diff / 60_000))} 分钟前`;
+      if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+      return fmtTime(ms);
     }
 
     /** 本轮建库是否已经跑完：暂停、出错都不算——说「索引已经生成完」才敢报去重率。 */
@@ -1159,16 +1171,25 @@ window.__ModuleLoader__.load({
        * 全文对账（indexRunning）短促，走 /status 一并拿 index 与 vectors 进度；
        * embedding 阶段可能持续很久（远端慢），改走轻量的 /vectors（不碰 FTS 统计），
        * 并把结果并入 status.vectors。连续 5 次 progress 无变化就把间隔从 1.5s 退到 15s，
-       * 一有变化立即回到 1.5s——这是防「长时间 embedding × 高频轮询」正反馈的关键。 */
+       * 一有变化立即回到 1.5s——这是防「长时间 embedding × 高频轮询」正反馈的关键。
+       *
+       * 空闲低频刷新（0.7.2）：0.7.x 建库快到面板几乎撞不见 building 阶段，
+       * 状态行冻结在挂载快照上，看着像索引死了。空闲时每 30s 拉一次轻量 /vectors，
+       * 块数与「最近同步」就能跟着走；标签页隐藏（document.hidden）时暂停。 */
       useEffect(() => {
         const indexing = indexRunning(status);
         const embedding = status?.vectors?.progress?.phase === 'embedding';
-        if (!indexing && !embedding) {
+        const idleRefresh = !indexing && !embedding
+          && status?.vectors?.enabled === true
+          && (typeof document === 'undefined' || document?.hidden !== true);
+        if (!indexing && !embedding && !idleRefresh) {
           pollBackoffRef.current.stale = 0;
           return undefined;
         }
         const prevProgress = status?.vectors?.progress;
-        const interval = embedding && pollBackoffRef.current.stale >= 5 ? 15000 : 1500;
+        const interval = embedding && pollBackoffRef.current.stale >= 5
+          ? 15000
+          : (idleRefresh ? 30000 : 1500);
         const handle = setTimeout(() => {
           if (indexing) {
             statusApi().then(setStatus).catch(() => {});
@@ -1626,6 +1647,14 @@ window.__ModuleLoader__.load({
             }
             const reuse = vecSettled(progress) ? reusePercent(vec) : null;
             if (reuse !== null) bits.push(t('semanticReuse', { pct: reuse }));
+            /* 最近一轮有产出（>0 块）时补一句，证明索引活着——不必撞见 building 阶段。 */
+            const last = vec.lastRound;
+            if (last !== null && last !== undefined && Number(last.chunks) > 0) {
+              const ago = fmtAgo(last.at);
+              if (ago !== '') {
+                bits.push(t('semanticLastRound', { ago, n: fmtNum(last.chunks) }));
+              }
+            }
           }
           statusBits.push(bits.join(' · '));
         }
